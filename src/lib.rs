@@ -68,10 +68,79 @@ pub unsafe fn dot_product_avx512(a: &[u8], b: &[u8]) -> u64 {
     }
 }
 
+/// NEON dot product of two byte slices → u64 (AArch64 / Apple Silicon).
+///
+/// Strategy (per 16-byte chunk):
+///   1. Load 16 × u8 from each slice into a 128-bit NEON vector.
+///   2. Widen-multiply the lower and upper 8 bytes: u8 × u8 → u16
+///      (`vmull_u8` / `vmull_high_u8`).
+///   3. Pairwise-add adjacent u16 products into four u32 lanes
+///      (`vpadalq_u16`).
+///   4. Flush the u32 accumulator to u64 every 16 384 chunks (256 KiB) to
+///      prevent overflow: each u32 lane grows by at most 4 × 255² = 260 100
+///      per chunk, and 16 384 × 260 100 < u32::MAX.
+///   5. Tail bytes (< 16) are zero-padded into a local buffer.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn dot_product_neon(a: &[u8], b: &[u8]) -> u64 {
+    use std::arch::aarch64::*;
+
+    assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let mut i = 0;
+
+    // Each u32 lane accumulates at most 4 * 255^2 = 260,100 per 16-byte chunk.
+    // A u32 saturates after ~16,513 chunks, so flush every 16,384 chunks (256 KiB)
+    // into a u64 accumulator.
+    const FLUSH_BYTES: usize = 16384 * 16; // 256 KiB
+
+    let mut total = vdupq_n_u64(0); // two u64 lanes
+
+    while i < n {
+        let batch_end = (i + FLUSH_BYTES).min(n);
+        let mut acc = vdupq_n_u32(0); // four u32 lanes
+
+        while i < batch_end {
+            let chunk = (batch_end - i).min(16);
+
+            let (va, vb) = if chunk == 16 {
+                (vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i)))
+            } else {
+                // Zero-pad tail into a local buffer so we never over-read.
+                let mut buf_a = [0u8; 16];
+                let mut buf_b = [0u8; 16];
+                buf_a[..chunk].copy_from_slice(&a[i..i + chunk]);
+                buf_b[..chunk].copy_from_slice(&b[i..i + chunk]);
+                (vld1q_u8(buf_a.as_ptr()), vld1q_u8(buf_b.as_ptr()))
+            };
+
+            // Lower 8 bytes: u8 × u8 → u16 (widening multiply)
+            let prod_lo = vmull_u8(vget_low_u8(va), vget_low_u8(vb));
+            // Upper 8 bytes: u8 × u8 → u16 (widening multiply)
+            let prod_hi = vmull_high_u8(va, vb);
+
+            // Pairwise-add adjacent u16 pairs into u32 lanes and accumulate.
+            acc = vpadalq_u16(acc, prod_lo);
+            acc = vpadalq_u16(acc, prod_hi);
+
+            i += chunk;
+        }
+
+        // Widen the four u32 lanes to two pairs of u64 and fold into total.
+        let acc_lo = vmovl_u32(vget_low_u32(acc));
+        let acc_hi = vmovl_high_u32(acc);
+        total = vaddq_u64(total, acc_lo);
+        total = vaddq_u64(total, acc_hi);
+    }
+
+    vaddvq_u64(total)
+}
+
 /// Returns the dot product of two `u8` slices as a `u64`, automatically
 /// selecting the fastest available implementation at runtime.
 ///
 /// On x86-64 with AVX-512F + AVX-512BW, delegates to [`dot_product_avx512`].
+/// On AArch64 (Apple Silicon and other ARM64), delegates to [`dot_product_neon`].
 /// On all other targets, falls back to [`dot_product_scalar`].
 ///
 /// The CPU feature check is performed on every call; obtain a function pointer
@@ -82,6 +151,10 @@ pub fn fast_dp8(a: &[u8], b: &[u8]) -> u64 {
     if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
         return unsafe { dot_product_avx512(a, b) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { dot_product_neon(a, b) };
+    // Scalar fallback for targets without the above SIMD paths.
+    #[allow(unreachable_code)]
     dot_product_scalar(a, b)
 }
 
@@ -112,7 +185,7 @@ mod tests {
         false
     }
 
-    /// Run scalar, optionally run AVX-512, assert they agree, return the scalar result.
+    /// Run scalar, optionally run AVX-512 and/or NEON, assert they agree, return the scalar result.
     fn check(a: &[u8], b: &[u8]) -> u64 {
         let scalar = dot_product_scalar(a, b);
         #[cfg(target_arch = "x86_64")]
@@ -121,6 +194,15 @@ mod tests {
             assert_eq!(
                 simd, scalar,
                 "avx512 ({simd}) != scalar ({scalar}) for len={}",
+                a.len()
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let simd = unsafe { dot_product_neon(a, b) };
+            assert_eq!(
+                simd, scalar,
+                "neon ({simd}) != scalar ({scalar}) for len={}",
                 a.len()
             );
         }
