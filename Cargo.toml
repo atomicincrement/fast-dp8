@@ -1,0 +1,24 @@
+[package]
+name = "fast-dp8"
+version = "0.1.0"
+edition = "2024"
+description = "AVX-512-accelerated u8 dot product with runtime CPU dispatch"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/atomicincrement/fast-dp8"
+keywords = ["simd", "avx512", "dot-product", "vectorization"]
+categories = ["algorithms", "hardware-support"]
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+png = "0.17"
+ureq = "2"
+
+[[example]]
+name = "pca"
+required-features = []
+
+[[bench]]
+name = "dot_product"
+harness = false
